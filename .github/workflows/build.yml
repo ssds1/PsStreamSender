@@ -1,4 +1,3 @@
-
 name: Build APK
 
 on:
@@ -13,6 +12,374 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Create project files
+        run: |
+          python3 - << 'PYEOF'
+          import os, textwrap
+
+          files = {
+          "settings.gradle.kts": textwrap.dedent("""\
+              pluginManagement {
+                  repositories {
+                      google()
+                      mavenCentral()
+                      gradlePluginPortal()
+                  }
+              }
+              dependencyResolutionManagement {
+                  repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+                  repositories {
+                      google()
+                      mavenCentral()
+                  }
+              }
+              rootProject.name = "PsStreamSender"
+              include(":app")
+          """),
+
+          "build.gradle.kts": textwrap.dedent("""\
+              plugins {
+                  id("com.android.application") version "8.2.0" apply false
+                  id("org.jetbrains.kotlin.android") version "1.9.20" apply false
+              }
+          """),
+
+          "gradle.properties": textwrap.dedent("""\
+              org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+              android.useAndroidX=true
+              kotlin.code.style=official
+              android.nonTransitiveRClass=true
+          """),
+
+          "app/build.gradle.kts": textwrap.dedent("""\
+              plugins {
+                  id("com.android.application")
+                  id("org.jetbrains.kotlin.android")
+              }
+              android {
+                  namespace = "com.example.pssender"
+                  compileSdk = 34
+                  defaultConfig {
+                      applicationId = "com.example.pssender"
+                      minSdk = 24
+                      targetSdk = 34
+                      versionCode = 1
+                      versionName = "1.0"
+                  }
+                  buildFeatures { compose = true }
+                  composeOptions { kotlinCompilerExtensionVersion = "1.5.4" }
+                  compileOptions {
+                      sourceCompatibility = JavaVersion.VERSION_17
+                      targetCompatibility = JavaVersion.VERSION_17
+                  }
+                  kotlinOptions { jvmTarget = "17" }
+              }
+              dependencies {
+                  implementation("androidx.core:core-ktx:1.12.0")
+                  implementation("androidx.activity:activity-compose:1.8.2")
+                  implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.6.2")
+                  implementation("androidx.lifecycle:lifecycle-runtime-compose:2.6.2")
+                  implementation(platform("androidx.compose:compose-bom:2024.02.00"))
+                  implementation("androidx.compose.ui:ui")
+                  implementation("androidx.compose.material3:material3")
+                  implementation("androidx.compose.material:material-icons-extended")
+                  implementation("com.squareup.okhttp3:okhttp:4.12.0")
+                  implementation("commons-net:commons-net:3.10.0")
+                  implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
+              }
+          """),
+
+          "app/src/main/AndroidManifest.xml": textwrap.dedent("""\
+              <?xml version="1.0" encoding="utf-8"?>
+              <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+                  <uses-permission android:name="android.permission.INTERNET"/>
+                  <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+                  <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
+                  <application
+                      android:allowBackup="true"
+                      android:label="PS Stream Sender"
+                      android:supportsRtl="true"
+                      android:usesCleartextTraffic="true"
+                      android:theme="@style/Theme.Material3.DayNight.NoActionBar">
+                      <activity
+                          android:name=".MainActivity"
+                          android:exported="true"
+                          android:configChanges="orientation|screenSize|keyboardHidden">
+                          <intent-filter>
+                              <action android:name="android.intent.action.MAIN"/>
+                              <category android:name="android.intent.category.LAUNCHER"/>
+                          </intent-filter>
+                      </activity>
+                  </application>
+              </manifest>
+          """),
+
+          "app/src/main/res/values/themes.xml": textwrap.dedent("""\
+              <?xml version="1.0" encoding="utf-8"?>
+              <resources>
+                  <style name="Theme.Material3.DayNight.NoActionBar"
+                         parent="android:Theme.Material.Light.NoActionBar"/>
+              </resources>
+          """),
+
+          "app/src/main/java/com/example/pssender/Prefs.kt": textwrap.dedent("""\
+              package com.example.pssender
+
+              import android.content.Context
+              import android.content.SharedPreferences
+
+              class Prefs(context: Context) {
+                  private val sp: SharedPreferences =
+                      context.getSharedPreferences("ps_sender", Context.MODE_PRIVATE)
+
+                  var psIp: String
+                      get() = sp.getString("ip", "192.168.1.50") ?: "192.168.1.50"
+                      set(v) = sp.edit().putString("ip", v).apply()
+
+                  var ftpPort: String
+                      get() = sp.getString("port", "2121") ?: "2121"
+                      set(v) = sp.edit().putString("port", v).apply()
+
+                  var ftpUser: String
+                      get() = sp.getString("user", "anonymous") ?: "anonymous"
+                      set(v) = sp.edit().putString("user", v).apply()
+
+                  var ftpPass: String
+                      get() = sp.getString("pass", "") ?: ""
+                      set(v) = sp.edit().putString("pass", v).apply()
+
+                  var remoteDir: String
+                      get() = sp.getString("dir", "/user/data/pkg/") ?: "/user/data/pkg/"
+                      set(v) = sp.edit().putString("dir", v).apply()
+              }
+          """),
+
+          "app/src/main/java/com/example/pssender/FtpStreamer.kt": textwrap.dedent("""\
+              package com.example.pssender
+
+              import kotlinx.coroutines.Dispatchers
+              import kotlinx.coroutines.withContext
+              import okhttp3.OkHttpClient
+              import okhttp3.Request
+              import org.apache.commons.net.ftp.FTP
+              import org.apache.commons.net.ftp.FTPClient
+              import java.net.URL
+              import java.net.URLEncoder
+              import java.util.concurrent.TimeUnit
+
+              class FtpStreamer(
+                  private val psIp: String,
+                  private val ftpPort: Int,
+                  private val ftpUser: String,
+                  private val ftpPass: String,
+                  private val remoteDir: String
+              ) {
+                  private val http = OkHttpClient.Builder()
+                      .connectTimeout(30, TimeUnit.SECONDS)
+                      .readTimeout(30, TimeUnit.SECONDS)
+                      .followRedirects(true)
+                      .build()
+
+                  suspend fun stream(url: String, onProgress: (Float, String, Long, Long) -> Unit) =
+                      withContext(Dispatchers.IO) {
+                          val req = Request.Builder()
+                              .url(url)
+                              .header("User-Agent", "Mozilla/5.0 (PS-Sender)")
+                              .build()
+                          val resp = http.newCall(req).execute()
+                          if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code} ${resp.message}")
+
+                          val body = resp.body ?: throw RuntimeException("Empty body")
+                          val total = body.contentLength()
+                          val fileName = extractName(url)
+                          val remotePath = remoteDir.trimEnd('/') + "/" + fileName
+
+                          val ftp = FTPClient().apply {
+                              connect(psIp, ftpPort)
+                              login(ftpUser, ftpPass)
+                              enterLocalPassiveMode()
+                              setFileType(FTP.BINARY_FILE_TYPE)
+                              setBufferSize(64 * 1024)
+                          }
+
+                          try {
+                              body.byteStream().use { input ->
+                                  val output = ftp.storeFileStream(remotePath)
+                                      ?: throw RuntimeException("FTP start failed: ${ftp.replyString.trim()}")
+                                  val buf = ByteArray(64 * 1024)
+                                  var done = 0L
+                                  var lastReport = 0L
+                                  while (true) {
+                                      val read = input.read(buf)
+                                      if (read <= 0) break
+                                      output.write(buf, 0, read)
+                                      done += read
+                                      if (done - lastReport >= 1024 * 1024) {
+                                          lastReport = done
+                                          val p = if (total > 0) done.toFloat() / total else 0f
+                                          val msg = if (total > 0)
+                                              "Sending ${bytes(done)} / ${bytes(total)} (${(p * 100).toInt()}%)"
+                                          else "Sending ${bytes(done)}"
+                                          onProgress(p, msg, done, total)
+                                      }
+                                  }
+                                  output.close()
+                                  if (!ftp.completePendingCommand())
+                                      throw RuntimeException("FTP failed: ${ftp.replyString.trim()}")
+                                  onProgress(1f, "Done -> $remotePath", done, total)
+                              }
+                          } finally {
+                              try { ftp.logout() } catch (_: Exception) {}
+                              try { ftp.disconnect() } catch (_: Exception) {}
+                              try { body.close() } catch (_: Exception) {}
+                          }
+                      }
+
+                  private fun extractName(url: String): String {
+                      val raw = URL(url).path.substringAfterLast('/').ifBlank { "game.pkg" }
+                      return URLEncoder.encode(raw, "UTF-8").replace("+", "%20")
+                  }
+
+                  private fun bytes(b: Long): String = when {
+                      b >= 1_073_741_824L -> "%.2f GB".format(b / 1_073_741_824.0)
+                      b >= 1_048_576L -> "%.1f MB".format(b / 1_048_576.0)
+                      b >= 1024 -> "%.1f KB".format(b / 1024.0)
+                      else -> "$b B"
+                  }
+              }
+          """),
+
+          "app/src/main/java/com/example/pssender/MainActivity.kt": textwrap.dedent("""\
+              package com.example.pssender
+
+              import android.os.Bundle
+              import androidx.activity.ComponentActivity
+              import androidx.activity.compose.setContent
+              import androidx.compose.foundation.layout.*
+              import androidx.compose.foundation.rememberScrollState
+              import androidx.compose.foundation.verticalScroll
+              import androidx.compose.material3.*
+              import androidx.compose.runtime.*
+              import androidx.compose.ui.Modifier
+              import androidx.compose.ui.platform.LocalContext
+              import androidx.compose.ui.unit.dp
+              import kotlinx.coroutines.*
+              import java.net.InetAddress
+
+              class MainActivity : ComponentActivity() {
+                  override fun onCreate(savedInstanceState: Bundle?) {
+                      super.onCreate(savedInstanceState)
+                      setContent { MaterialTheme { App() } }
+                  }
+              }
+
+              @OptIn(ExperimentalMaterial3Api::class)
+              @Composable
+              fun App() {
+                  val ctx = LocalContext.current
+                  val prefs = remember { Prefs(ctx) }
+                  var url by remember { mutableStateOf("") }
+                  var ip by remember { mutableStateOf(prefs.psIp) }
+                  var port by remember { mutableStateOf(prefs.ftpPort) }
+                  var user by remember { mutableStateOf(prefs.ftpUser) }
+                  var pass by remember { mutableStateOf(prefs.ftpPass) }
+                  var dir by remember { mutableStateOf(prefs.remoteDir) }
+                  var status by remember { mutableStateOf("Ready") }
+                  var progress by remember { mutableStateOf(0f) }
+                  var busy by remember { mutableStateOf(false) }
+                  val scope = rememberCoroutineScope()
+
+                  Column(
+                      modifier = Modifier.fillMaxSize().padding(16.dp).verticalScroll(rememberScrollState()),
+                      verticalArrangement = Arrangement.spacedBy(10.dp)
+                  ) {
+                      Text("PS Stream Sender", style = MaterialTheme.typography.headlineMedium)
+                      OutlinedTextField(
+                          value = url, onValueChange = { url = it },
+                          label = { Text("Game URL (Direct)") },
+                          modifier = Modifier.fillMaxWidth(), enabled = !busy
+                      )
+                      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                          OutlinedTextField(
+                              value = ip, onValueChange = { ip = it },
+                              label = { Text("PS IP") },
+                              modifier = Modifier.weight(1f), singleLine = true, enabled = !busy
+                          )
+                          OutlinedButton(
+                              onClick = {
+                                  scope.launch(Dispatchers.IO) {
+                                      val ok = try {
+                                          InetAddress.getByName(ip).isReachable(2000)
+                                      } catch (e: Exception) { false }
+                                      withContext(Dispatchers.Main) {
+                                          status = if (ok) "PS reachable" else "PS not reachable"
+                                      }
+                                  }
+                              },
+                              enabled = !busy && ip.isNotBlank(),
+                              modifier = Modifier.height(56.dp)
+                          ) { Text("Test") }
+                      }
+                      OutlinedTextField(value = port, onValueChange = { port = it },
+                          label = { Text("FTP Port") }, modifier = Modifier.fillMaxWidth(),
+                          singleLine = true, enabled = !busy)
+                      OutlinedTextField(value = user, onValueChange = { user = it },
+                          label = { Text("FTP User") }, modifier = Modifier.fillMaxWidth(),
+                          singleLine = true, enabled = !busy)
+                      OutlinedTextField(value = pass, onValueChange = { pass = it },
+                          label = { Text("FTP Pass") }, modifier = Modifier.fillMaxWidth(),
+                          singleLine = true, enabled = !busy)
+                      OutlinedTextField(value = dir, onValueChange = { dir = it },
+                          label = { Text("Remote Path") }, modifier = Modifier.fillMaxWidth(),
+                          singleLine = true, enabled = !busy)
+
+                      Button(
+                          onClick = {
+                              if (url.isBlank() || ip.isBlank()) {
+                                  status = "Enter URL and IP"; return@Button
+                              }
+                              prefs.psIp = ip; prefs.ftpPort = port; prefs.ftpUser = user
+                              prefs.ftpPass = pass; prefs.remoteDir = dir
+                              busy = true; progress = 0f; status = "Starting..."
+                              scope.launch {
+                                  try {
+                                      FtpStreamer(
+                                          ip, port.toIntOrNull() ?: 2121, user, pass, dir
+                                      ).stream(url) { p, msg, _, _ ->
+                                          scope.launch(Dispatchers.Main) {
+                                              progress = p; status = msg
+                                          }
+                                      }
+                                  } catch (e: Exception) {
+                                      status = "Error: ${e.message}"
+                                  } finally {
+                                      busy = false
+                                  }
+                              }
+                          },
+                          enabled = !busy,
+                          modifier = Modifier.fillMaxWidth().height(56.dp)
+                      ) { Text(if (busy) "Streaming..." else "Stream to PS") }
+
+                      if (progress > 0f) {
+                          LinearProgressIndicator(
+                              progress = { progress },
+                              modifier = Modifier.fillMaxWidth().height(8.dp)
+                          )
+                      }
+                      Text(status, style = MaterialTheme.typography.bodyMedium)
+                  }
+              }
+          """)
+          }
+
+          for path, content in files.items():
+              os.makedirs(os.path.dirname(path), exist_ok=True)
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(content)
+          print("Project files created successfully.")
+          PYEOF
+
       - name: Setup JDK 17
         uses: actions/setup-java@v4
         with:
@@ -20,7 +387,7 @@ jobs:
           java-version: '17'
 
       - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
         with:
           packages: 'platform-tools platforms;android-34 build-tools;34.0.0'
 
